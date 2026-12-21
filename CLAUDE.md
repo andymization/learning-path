@@ -21,10 +21,22 @@ There is no build/test/lint tooling in this repo. To work on it:
 **No backend.** Persistence is done entirely through the GitHub Contents API committing directly to the `main` branch of this repo — the git history *is* the database. Course completions show up as commits like `5/8 done (2026)` (see `saveState()` in `index.html`).
 
 **Two data files per year, loaded independently:**
-- `courses-YYYY.json` — static course catalog. Edited manually/uploaded, never written by the app. `renderCourses()` needs more than the obvious fields, and a file missing them fails in ways that are hard to read, so the full shape is:
+- `courses-YYYY.json` — static course catalog. Edited manually/uploaded, never written by the app. The shape the existing files carry is:
   - root: `title` and `subtitle` as `{de, en}` objects, plus `source`, `year` and `blocks`
   - `blocks[]`: `id`, `icon`, `title` as `{de, en}`, and `courses`
   - `courses[]`: `id`, `title` (**a plain string, not** `{de, en}`), `duration`, `hours`, `level`, `url`, `platform`, `excelRow`
+
+  Not all of those carry the same weight, and a blank page is debugged much
+  faster knowing which is which. **Fatal if absent**, because the access is
+  unguarded property lookup on `undefined`: `coursesData.title[lang]`,
+  `coursesData.subtitle[lang]` and `block.title[lang]`. Because they throw
+  inside `setLang()`, `hideLoader()` at the end of `init()` is never reached
+  and the page hangs on the loading screen. **Fatal but quiet**: a missing
+  course `id` keys every completion as `undefined` in `state-YYYY.json`.
+  **Guarded**: `coursesData.source` (`|| ''`). **Not read at all** by
+  `index.html`, present for the reader rather than the code: `coursesData.year`
+  and `block.id`. Keep them for consistency, but do not go looking there when
+  something breaks.
 - `state-YYYY.json` — dynamic progress state (`{ updatedAt, courses: { <courseId>: { completedAt, cert } } }`). Written by the app via the GitHub API when the owner checks off a course or adds a certificate URL.
 
 **Owner vs. viewer mode**, determined entirely client-side:
@@ -38,9 +50,20 @@ There is no build/test/lint tooling in this repo. To work on it:
 
 `?nav=top|bottom` controls where the year-switcher buttons render (`renderYearNav()`), defaulting to `bottom`.
 
-**i18n:** Most UI strings live in the `i18n` object (`de`/`en`) near the top of the `<script>` block, accessed via the `t(key, ...args)` helper. Language is auto-detected from `navigator.language`, overridable via the DE/EN buttons, and persisted in `localStorage` (`lernpfad-lang`). Not everything is in there, so an audit that stops at the `i18n` object is incomplete: the `⚠️ courses-${year}.json not found` message (in both `init()` and `switchYear()`), `'⚠️ ' + e.message` in `saveState()`, the `📋 Excel #` badge and the `LinkedIn Learning` badge in `editCert()` are hardcoded.
+**i18n:** Most UI strings live in the `i18n` object (`de`/`en`) near the top of the `<script>` block, accessed via the `t(key, ...args)` helper. Language is auto-detected from `navigator.language`, overridable via the DE/EN buttons, and persisted in `localStorage` (`lernpfad-lang`). Not everything is in there, so an audit that stops at the `i18n` object is
+incomplete — and the most visible omission is not in the script at all. The
+loader label `Learning Path wird geladen…` is static markup, so **every
+visitor gets it in German**, for at least the 2800 ms of `minDisplay`,
+whatever `lang` says. The other hardcoded strings: the `GitHub Token...`
+placeholder on `tokenInput`, the `⚠️ courses-${year}.json not found` message
+(in both `init()` and `switchYear()`), `'⚠️ ' + e.message` in `saveState()`,
+the `📋 Excel #` badge, and the `LinkedIn Learning` badge — which appears
+**twice**, in `renderProof()` and in `editCert()`. `renderProof()` is the one
+that runs on every render of a completed course; `editCert()` only fires when
+the owner clicks edit, so localising just that one fixes the rare path and
+leaves the common one German.
 
-**Rendering flow:** `init()` detects language, token and year, then calls `loadCourses()` + `loadState()` (both year-scoped, both with the authenticated/unauthenticated fetch branching described above) and finally `setLang(lang)`. **`setLang()` is what renders** — it runs `renderCourses()` → `applyToDom()` → `updateStats()` → `showLastUpdate()`. It looks like a mere language setter sitting at the end of `init()`; removing or moving it leaves the page empty once the loader disappears. `switchYear()` is the second entry into the same sequence and has to stay in step with it. `toggleCourse()` and `saveCert()` mutate `currentState` in place and call `saveState()` to persist.
+**Rendering flow:** `init()` — an IIFE at the very end of the `<script>` block (`(async function init() { … })();`), so there is no `window.onload` and nothing calls it by name — detects language, token and year, then calls `loadCourses()` + `loadState()` (both year-scoped, both with the authenticated/unauthenticated fetch branching described above) and finally `setLang(lang)`. **`setLang()` is what renders** — it runs `renderCourses()` → `applyToDom()` → `updateStats()` → `showLastUpdate()`. It looks like a mere language setter sitting at the end of `init()`; removing or moving it leaves the page empty once the loader disappears. `switchYear()` is the second entry into the same sequence and has to stay in step with it. `toggleCourse()` and `saveCert()` mutate `currentState` in place and call `saveState()` to persist.
 
 ## Conventions
 
