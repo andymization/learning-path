@@ -12,30 +12,39 @@ There is no build/test/lint tooling in this repo. To work on it:
 
 - Edit `index.html` directly.
 - Preview by opening the file in a browser or serving the directory locally (e.g. `python3 -m http.server`), then visit `http://localhost:8000/index.html?year=2026`.
+- **A local preview does not read the local JSON.** `REPO` is hardcoded (`const REPO = 'andymization/learning-path'`) and there is not a single relative `fetch()` in the file — course and state data always come from `api.github.com` or `raw.githubusercontent.com`, i.e. from what is *committed*. Editing `courses-2026.json` locally and reloading shows no change; that is not a broken edit. To see catalog changes you have to commit and push them.
 - To test owner (read+write) mode locally, append `#token=<GITHUB_PAT>` to the URL — this requires a real fine-grained GitHub PAT with contents read/write on this repo, since writes go straight to the GitHub Contents API (see below).
-- There is no CI. Verify changes manually in the browser before committing.
+- There is no CI. Verify changes manually in the browser before committing — but see the point above about *what* you are verifying against.
 
 ## Architecture
 
 **No backend.** Persistence is done entirely through the GitHub Contents API committing directly to the `main` branch of this repo — the git history *is* the database. Course completions show up as commits like `5/8 done (2026)` (see `saveState()` in `index.html`).
 
 **Two data files per year, loaded independently:**
-- `courses-YYYY.json` — static course catalog (blocks → courses, with title/duration/hours/level/url/excelRow). Edited manually/uploaded, never written by the app.
+- `courses-YYYY.json` — static course catalog. Edited manually/uploaded, never written by the app. `renderCourses()` needs more than the obvious fields, and a file missing them fails in ways that are hard to read, so the full shape is:
+  - root: `title` and `subtitle` as `{de, en}` objects, plus `source`, `year` and `blocks`
+  - `blocks[]`: `id`, `icon`, `title` as `{de, en}`, and `courses`
+  - `courses[]`: `id`, `title` (**a plain string, not** `{de, en}`), `duration`, `hours`, `level`, `url`, `platform`, `excelRow`
 - `state-YYYY.json` — dynamic progress state (`{ updatedAt, courses: { <courseId>: { completedAt, cert } } }`). Written by the app via the GitHub API when the owner checks off a course or adds a certificate URL.
 
 **Owner vs. viewer mode**, determined entirely client-side:
-- A GitHub PAT passed as `#token=<PAT>` in the URL hash is stored in `localStorage` (`lernpfad-gh-token`) and makes the session "owner" (`isOwner = true`): checkboxes are clickable, certificate URLs editable, and `saveState()` PUTs the updated `state-YYYY.json` (base64-encoded, with the existing file's `sha` for the update) straight to the GitHub Contents API.
-- Without a token, the session is read-only "viewer" mode: data is fetched anonymously via `raw.githubusercontent.com` instead of the authenticated `api.github.com/repos/.../contents/...` endpoint (used for both courses and state files when a token is present, so an owner always sees the latest committed content, bypassing any CDN cache on the raw URL).
+- A GitHub PAT makes the session "owner" (`isOwner = true`): checkboxes are clickable, certificate URLs editable, and `saveState()` PUTs the updated `state-YYYY.json` (base64-encoded, with the existing file's `sha` for the update) straight to the GitHub Contents API.
+- The token reaches `localStorage` (`lernpfad-gh-token`) two ways: from `#token=<PAT>` in the URL hash, or typed into the in-page field (`#tokenSection` / `tokenInput`, submitted by `saveTokenBtn()`). `init()` then sets `isOwner` from `localStorage` alone — clearing the hash does not log anyone out. The token is removed only when a write comes back 401/403, so it otherwise persists indefinitely.
+- Without a token, the session is read-only "viewer" mode: course and state data are fetched anonymously via `raw.githubusercontent.com` instead of the authenticated `api.github.com/repos/.../contents/...` endpoint (used for both files when a token is present, so an owner always sees the latest committed content, bypassing any CDN cache on the raw URL). `detectYears()` is the exception — it hits the contents endpoint either way, with the token header only if there is one.
 
-**Multi-year support:** `detectYears()` lists the repo root via the GitHub API/contents endpoint and regex-matches `courses-(\d{4})\.json` to discover available years (falls back to the current year if the listing fails, e.g. for unauthenticated rate-limited requests). The `?year=` query param selects the active year; `?nav=top|bottom` controls where the year-switcher buttons render (`renderYearNav()`). Adding a new year is just uploading a new `courses-YYYY.json` — no code change needed.
+**Multi-year support:** `detectYears()` lists the repo root and regex-matches `courses-(\d{4})\.json` to discover available years, sorted **ascending**. Adding a new year is uploading a new `courses-YYYY.json` — no code change needed, provided the file carries the full shape above. Two edges worth knowing before touching the year logic:
+- `?year=` is honoured only if that year was discovered (`availableYears.includes(urlYear)`). When the anonymous listing is rate-limited, `detectYears()` falls back to `[currentYear]`, and a shared `?year=2027` link then silently opens the current year instead.
+- If the current year is not among the available years, `init()` picks `availableYears[0]` — the **oldest**, not the newest. In 2028 with only 2026 and 2027 present, the page opens on 2026.
 
-**i18n:** All UI strings live in the `i18n` object (`de`/`en`) near the top of the `<script>` block, accessed via the `t(key, ...args)` helper. Language is auto-detected from `navigator.language`, overridable via the DE/EN buttons, and persisted in `localStorage` (`lernpfad-lang`). Course titles/blocks themselves are defined per-language directly inside `courses-YYYY.json` (`title.de` / `title.en`).
+`?nav=top|bottom` controls where the year-switcher buttons render (`renderYearNav()`), defaulting to `bottom`.
 
-**Rendering flow:** `init()` → detect language/token/year → `loadCourses()` + `loadState()` (both year-scoped, both with the authenticated/unauthenticated fetch branching described above) → `renderCourses()` builds the DOM from `coursesData` → `applyToDom()` overlays completion/cert state from `currentState` → `updateStats()` updates the progress bar/stats. `toggleCourse()` and `saveCert()` mutate `currentState` in place and call `saveState()` to persist.
+**i18n:** Most UI strings live in the `i18n` object (`de`/`en`) near the top of the `<script>` block, accessed via the `t(key, ...args)` helper. Language is auto-detected from `navigator.language`, overridable via the DE/EN buttons, and persisted in `localStorage` (`lernpfad-lang`). Not everything is in there, so an audit that stops at the `i18n` object is incomplete: the `⚠️ courses-${year}.json not found` message (in both `init()` and `switchYear()`), `'⚠️ ' + e.message` in `saveState()`, the `📋 Excel #` badge and the `LinkedIn Learning` badge in `editCert()` are hardcoded.
+
+**Rendering flow:** `init()` detects language, token and year, then calls `loadCourses()` + `loadState()` (both year-scoped, both with the authenticated/unauthenticated fetch branching described above) and finally `setLang(lang)`. **`setLang()` is what renders** — it runs `renderCourses()` → `applyToDom()` → `updateStats()` → `showLastUpdate()`. It looks like a mere language setter sitting at the end of `init()`; removing or moving it leaves the page empty once the loader disappears. `switchYear()` is the second entry into the same sequence and has to stay in step with it. `toggleCourse()` and `saveCert()` mutate `currentState` in place and call `saveState()` to persist.
 
 ## Conventions
 
 - Keep everything in `index.html` — this project intentionally has no build pipeline or bundler; do not introduce one without discussion.
-- `state-YYYY.json` is generated/committed by the app itself; avoid hand-editing it except for corrections, and preserve its shape (`updatedAt`, `courses: { id: { completedAt, cert } }`).
+- `state-YYYY.json` is generated/committed by the app itself; avoid hand-editing it except for corrections, and preserve its shape (`updatedAt`, `courses: { id: { completedAt, cert } }`). **Close any open tab of the app first.** `saveState()` re-fetches only the file's `sha`, never its content, and PUTs the tab's in-memory `currentState` wholesale — so the next checkbox click in a stale tab overwrites a correction made in the web editor, and because the `sha` is fresh there is no conflict and no error to notice.
 - `courses-YYYY.json` entries carry an `excelRow` field for traceability back to the source "LinkedIn Course List" spreadsheet — keep it when adding/editing courses.
 - `.nojekyll` must remain at the repo root so GitHub Pages serves the raw files as-is.
