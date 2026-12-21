@@ -27,13 +27,19 @@ There is no build/test/lint tooling in this repo. To work on it:
   - `courses[]`: `id`, `title` (**a plain string, not** `{de, en}`), `duration`, `hours`, `level`, `url`, `platform`, `excelRow`
 
   Not all of those carry the same weight, and a blank page is debugged much
-  faster knowing which is which.
+  faster knowing which is which. The grouping below is a guide, not a promise
+  of completeness — `renderCourses()` interpolates most fields straight into
+  `innerHTML`, so a field not named here most likely belongs to the third
+  group.
 
-  **Fatal if absent**, because the access is unguarded property lookup on
-  `undefined`, in the order `renderCourses()` reaches them:
-  `coursesData.blocks` and `block.courses` first, in the totals loop at the
-  top of the function, then `coursesData.title[lang]`, `coursesData.subtitle[lang]` and
-  `block.title[lang]`. Reached through `init()`, the throw happens inside
+  **Fatal if absent**: the container objects `coursesData.blocks`,
+  `block.courses`, `coursesData.title`, `coursesData.subtitle` and
+  `block.title`. `blocks` and `courses` throw first, in the totals loop at the
+  top of `renderCourses()`, before any title is read. It is the objects that
+  matter, not the language keys inside them — every read is `… [lang] || … .en`,
+  so a missing `de` falls back to English silently and a missing `en` renders
+  the literal `undefined`; neither crashes.
+  Reached through `init()`, the throw happens inside
   `setLang()`, so `hideLoader()` at the end of `init()` is never called and
   the page hangs on the loading screen. Reached through `switchYear()` the
   loader is already gone, and the symptom is a half-rendered page still
@@ -48,19 +54,28 @@ There is no build/test/lint tooling in this repo. To work on it:
   `updateStats()` adds `parseFloat("undefined")` per done card, so the hours
   stat reads `NaN` too.
 
+  **Renders the word `undefined`**, with no error: `block.icon`,
+  `course.duration`, `course.level`, `course.platform` and `course.excelRow`.
+  `course.url` is in this group too and is the one that bites —
+  `href="undefined"` looks like a working "▶ Start" link until someone clicks
+  it.
+
   **Guarded**: `coursesData.source` (`|| ''`). **Not read at all** by
   `index.html`, present for the reader rather than the code: `coursesData.year`
   and `block.id`. Keep them for consistency, but do not go looking there when
   something breaks.
-- `state-YYYY.json` — dynamic progress state (`{ updatedAt, courses: { <courseId>: { completedAt, cert } } }`). Written by the app via the GitHub API when the owner checks off a course or adds a certificate URL.
+- `state-YYYY.json` — dynamic progress state (`{ updatedAt, courses: { <courseId>: { completedAt, cert } } }`). Written by the app via the GitHub API when the owner checks off a course or adds a certificate URL. `loadState()` also still accepts a legacy shape, `{ completed: [<courseId>, …] }`, and converts it — **forcing `cert: null` on every entry**. A state file restored or hand-written in that old array form therefore loads looking perfectly fine and drops every certificate URL on the next save. That is one of two ways an ordinary-looking click destroys data; the other is in the loader section below.
 
 **Owner vs. viewer mode**, determined entirely client-side:
 - A GitHub PAT makes the session "owner" (`isOwner = true`): checkboxes are clickable, certificate URLs editable, and `saveState()` PUTs the updated `state-YYYY.json` (base64-encoded, with the existing file's `sha` for the update) straight to the GitHub Contents API.
-- The token reaches `localStorage` (`lernpfad-gh-token`) two ways: from `#token=<PAT>` in the URL hash, or typed into the in-page field (`#tokenSection` / `tokenInput`, submitted by `saveTokenBtn()`). `init()` then sets `isOwner` from `localStorage` alone — clearing the hash does not log anyone out. The token is removed only when a write comes back 401/403, so it otherwise persists indefinitely.
+- **`#token=<PAT>` in the URL hash is the only way in on a fresh browser.** There is an in-page field (`#tokenSection` / `tokenInput` / `saveTokenBtn()`), but it is `display:none` in the markup and gets un-hidden only from inside `saveState()`, which is itself reachable only once `isOwner` is already true. It is a re-entry path after a 401/403 cleared an accepted token, not a first login — do not send anyone to a field they cannot make appear.
+- `init()` sets `isOwner` from `localStorage` alone, so clearing the hash logs nobody out, and the token is removed only when a write comes back 401/403 — otherwise it persists indefinitely. Nothing clears `window.location.hash` either, so a PAT handed over that way stays in the address bar, in the browser history, and in any URL copied from it afterwards.
 - Without a token, the session is read-only "viewer" mode: course and state data are fetched anonymously via `raw.githubusercontent.com` instead of the authenticated `api.github.com/repos/.../contents/...` endpoint, which is used for both files when a token is present. (Not for cache reasons — the anonymous fetches already append `?t=${Date.now()}`, so the raw path is not stale either.) `detectYears()` is the exception: it hits the contents endpoint either way, with the token header only if there is one.
 - **The branches do not fall back to one another**, and the two loaders fail differently — which matters more than it looks:
-  - `loadCourses()` returns `null` on anything that is not an ok response, and its `try` also swallows a `JSON.parse` failure, so a committed-but-malformed catalog is indistinguishable from a missing one. Both show `⚠️ courses-YYYY.json not found`. So does a valid request made with an expired or revoked PAT, since the token is cleared only by a *write* returning 401/403. Three different causes, one message: check that the JSON parses and clear `lernpfad-gh-token` before concluding the file is absent.
-  - `loadState()` never returns `null`. It falls through to `{ courses: {}, updatedAt: null }`, so a failed state fetch looks exactly like a fresh year with nothing completed. **This is the one place where a transient error can destroy data.** With a valid token, if the courses fetch succeeds and the state fetch does not — a secondary rate limit between the two calls is enough — the page renders every course as undone, and the owner's next checkbox click PUTs that empty state over the real file, with a `sha` fetched a moment earlier so nothing conflicts. Every completion is gone, from a click that looked normal. Do not add a `if (!state)` guard expecting it to catch this; it cannot fire.
+  - `loadCourses()` returns `null` on anything that is not an ok response, and its `try` also swallows a `JSON.parse` failure, so a committed-but-malformed catalog is indistinguishable from a missing one. Both show `⚠️ courses-YYYY.json not found`. So does a valid request made with an expired or revoked PAT, since the token is cleared only by a *write* returning 401/403 — and so does a plain transient failure, a secondary rate limit or a 5xx on that one fetch. Four causes, one message, and the file actually being absent is only one of them: check that the JSON parses, clear `lernpfad-gh-token`, and simply retry, before concluding anything.
+  - `loadState()` never returns `null`. It falls through to `{ courses: {}, updatedAt: null }`, so a failed state fetch looks exactly like a fresh year with nothing completed. With a valid token, if the courses fetch succeeds and the state fetch does not — a secondary rate limit between the two calls is enough — the page renders every course as undone, and the next write PUTs that empty state over the real file with a `sha` fetched a moment earlier, so nothing conflicts and nothing errors. Every completion gone. A `if (!state)` guard cannot catch this; it never fires.
+
+    **Any** write does it, not only a checkbox: `toggleCourse()`, `saveCert()` and `saveTokenBtn()` all call `saveState()`, the last one unconditionally right after storing the token. Pasting a fresh PAT into the re-entry field is therefore enough on its own, with no course touched. So the advice is not "don't tick anything" — it is reload before writing anything at all.
 
 **Multi-year support:** `detectYears()` lists the repo root and regex-matches `courses-(\d{4})\.json` to discover available years, sorted **ascending**. Adding a new year is uploading a new `courses-YYYY.json` — no code change needed, provided the file carries the full shape above. Two edges worth knowing before touching the year logic:
 - `?year=` is honoured only if that year was discovered (`availableYears.includes(urlYear)`). When the anonymous listing is rate-limited, `detectYears()` falls back to `[currentYear]`, and a shared `?year=2027` link then silently opens the current year instead.
