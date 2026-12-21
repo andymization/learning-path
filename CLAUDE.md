@@ -31,8 +31,8 @@ There is no build/test/lint tooling in this repo. To work on it:
 
   **Fatal if absent**, because the access is unguarded property lookup on
   `undefined`, in the order `renderCourses()` reaches them:
-  `coursesData.blocks` and `block.courses` first (line 314, the totals loop),
-  then `coursesData.title[lang]`, `coursesData.subtitle[lang]` and
+  `coursesData.blocks` and `block.courses` first, in the totals loop at the
+  top of the function, then `coursesData.title[lang]`, `coursesData.subtitle[lang]` and
   `block.title[lang]`. Reached through `init()`, the throw happens inside
   `setLang()`, so `hideLoader()` at the end of `init()` is never called and
   the page hangs on the loading screen. Reached through `switchYear()` the
@@ -58,7 +58,9 @@ There is no build/test/lint tooling in this repo. To work on it:
 - A GitHub PAT makes the session "owner" (`isOwner = true`): checkboxes are clickable, certificate URLs editable, and `saveState()` PUTs the updated `state-YYYY.json` (base64-encoded, with the existing file's `sha` for the update) straight to the GitHub Contents API.
 - The token reaches `localStorage` (`lernpfad-gh-token`) two ways: from `#token=<PAT>` in the URL hash, or typed into the in-page field (`#tokenSection` / `tokenInput`, submitted by `saveTokenBtn()`). `init()` then sets `isOwner` from `localStorage` alone — clearing the hash does not log anyone out. The token is removed only when a write comes back 401/403, so it otherwise persists indefinitely.
 - Without a token, the session is read-only "viewer" mode: course and state data are fetched anonymously via `raw.githubusercontent.com` instead of the authenticated `api.github.com/repos/.../contents/...` endpoint, which is used for both files when a token is present. (Not for cache reasons — the anonymous fetches already append `?t=${Date.now()}`, so the raw path is not stale either.) `detectYears()` is the exception: it hits the contents endpoint either way, with the token header only if there is one.
-- **The branches do not fall back to one another.** With a token in `localStorage`, `loadCourses()` and `loadState()` only try the authenticated endpoint and return `null` on any non-ok response; the token is cleared only by a write returning 401/403. A PAT that has expired or been revoked therefore produces `⚠️ courses-YYYY.json not found` for a file that is committed and present, and nothing on screen points at the token. If that message appears, clear `lernpfad-gh-token` before looking for the file.
+- **The branches do not fall back to one another**, and the two loaders fail differently — which matters more than it looks:
+  - `loadCourses()` returns `null` on anything that is not an ok response, and its `try` also swallows a `JSON.parse` failure, so a committed-but-malformed catalog is indistinguishable from a missing one. Both show `⚠️ courses-YYYY.json not found`. So does a valid request made with an expired or revoked PAT, since the token is cleared only by a *write* returning 401/403. Three different causes, one message: check that the JSON parses and clear `lernpfad-gh-token` before concluding the file is absent.
+  - `loadState()` never returns `null`. It falls through to `{ courses: {}, updatedAt: null }`, so a failed state fetch looks exactly like a fresh year with nothing completed. **This is the one place where a transient error can destroy data.** With a valid token, if the courses fetch succeeds and the state fetch does not — a secondary rate limit between the two calls is enough — the page renders every course as undone, and the owner's next checkbox click PUTs that empty state over the real file, with a `sha` fetched a moment earlier so nothing conflicts. Every completion is gone, from a click that looked normal. Do not add a `if (!state)` guard expecting it to catch this; it cannot fire.
 
 **Multi-year support:** `detectYears()` lists the repo root and regex-matches `courses-(\d{4})\.json` to discover available years, sorted **ascending**. Adding a new year is uploading a new `courses-YYYY.json` — no code change needed, provided the file carries the full shape above. Two edges worth knowing before touching the year logic:
 - `?year=` is honoured only if that year was discovered (`availableYears.includes(urlYear)`). When the anonymous listing is rate-limited, `detectYears()` falls back to `[currentYear]`, and a shared `?year=2027` link then silently opens the current year instead.
@@ -78,8 +80,9 @@ go by. (`<title>` is *not* in this group: `renderCourses()` overwrites it
 from the catalog on every render.) The other hardcoded strings: the
 `GitHub Token...` placeholder on `tokenInput`, the
 `⚠️ courses-${year}.json not found` message (in both `init()` and
-`switchYear()`), `'⚠️ ' + e.message` in `saveState()`, and the `📋 Excel #`
-badge.
+`switchYear()`), `'⚠️ ' + e.message` in `saveState()`, the `📋 Excel #`
+badge, and `title="Certificate"` on the medal link in `updateBadge()` — a
+tooltip, so it is easy to miss by eye and not at all by a screen reader.
 
 **Rendering flow:** `init()` — an IIFE at the very end of the `<script>` block (`(async function init() { … })();`), so there is no `window.onload` and nothing calls it by name — detects language, token and year, then calls `loadCourses()` + `loadState()` (both year-scoped, both with the authenticated/unauthenticated fetch branching described above) and finally `setLang(lang)`. **`setLang()` is what renders** — it runs `renderCourses()` → `applyToDom()` → `updateStats()` → `showLastUpdate()`. It looks like a mere language setter sitting at the end of `init()`; removing or moving it leaves the page empty once the loader disappears. `switchYear()` is the second entry into the same sequence and has to stay in step with it. `toggleCourse()` and `saveCert()` mutate `currentState` in place and call `saveState()` to persist.
 
